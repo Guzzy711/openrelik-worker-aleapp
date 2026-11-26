@@ -78,6 +78,7 @@ def test_command():
 def test_catalog():
     assert aleapp.ALEAPP_VERSION
     assert len(aleapp.MODULES) > 1000
-    assert all(set(info) == {"name", "category"} for info in aleapp.MODULES.values())
+    assert all(set(info) == {"name", "category", "paths"} for info in aleapp.MODULES.values())
+    assert "*/com.android.providers.contacts/databases/contact*" in aleapp.MODULES["get_calllogs"]["paths"]
     for plugins in aleapp.PROFILES.values():
         assert set(plugins) <= set(aleapp.MODULES)

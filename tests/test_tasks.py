@@ -15,6 +15,7 @@
 import base64
 import json
 import os
+import sys
 import zipfile
 
 import pytest
@@ -109,3 +110,49 @@ def test_input_filter_takes_both_cases():
     files = [{"path": f"/x/{n}", "display_name": n} for n in names]
     kept = get_input_files(None, files, filter=tasks.COMPATIBLE_INPUTS)
     assert [f["display_name"] for f in kept] == names[:4]
+
+
+def extract(input_path, tmp_path, **config):
+    out = tmp_path / "output"
+    out.mkdir(exist_ok=True)
+    tasks.extract.send_event = lambda *a, **k: None
+    result = tasks.extract.run(
+        input_files=[{"id": 1, "path": input_path, "display_name": os.path.basename(input_path)}],
+        output_path=str(out),
+        workflow_id="wf",
+        task_config=config,
+    )
+    return json.loads(base64.b64decode(result)), out
+
+
+@pytest.mark.parametrize("fixture", ["ffs_tar", "ffs_tgz", "ffs_zip"])
+def test_extract_full_file_system(fixture, request, fake_aleapp, tmp_path):
+    path = request.getfixturevalue(fixture)
+    result, out = extract(path, tmp_path, artifacts=["get_calllogs"])
+    [contacts] = result["output_files"]
+    assert contacts["original_path"] == "/data/data/com.android.providers.contacts/databases/contacts2.db"
+    assert contacts["display_name"] == "contacts2.db"
+    assert contacts["data_type"] == "aleapp:file:get_calllogs"
+    assert open(contacts["path"], "rb").read() == b"contacts"
+    assert "|get_calllogs|1|" in result["task_report"]["content"]
+    assert not [p for p in os.listdir(out) if p.startswith("aleapp-")]
+
+
+def test_extract_needs_a_selection(ffs_tar, fake_aleapp, tmp_path):
+    with pytest.raises(RuntimeError, match="Select artifacts or a profile"):
+        extract(ffs_tar, tmp_path)
+
+
+def test_extract_rejects_disk_images(tmp_path, fake_aleapp):
+    image = tmp_path / "pixel.E01"
+    image.write_bytes(b"EVF")
+    with pytest.raises(RuntimeError, match="from a disk image is not supported"):
+        extract(str(image), tmp_path, artifacts=["get_calllogs"])
+
+
+def test_run_aleapp_redacts_secrets(tmp_path, fake_aleapp):
+    cmd = [sys.executable, "-c", "print('key is " + SIGNAL_KEY + "')"]
+    tail = tasks.run_aleapp(type("T", (), {"send_event": lambda *a, **k: None})(),
+                            cmd, dict(os.environ), str(tmp_path / "log"), (SIGNAL_KEY,))
+    assert list(tail) == ["key is ********"]
+    assert SIGNAL_KEY not in (tmp_path / "log").read_text()

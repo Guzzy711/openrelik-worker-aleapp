@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 import time
 import zipfile
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
 from openrelik_common import telemetry
@@ -143,8 +144,12 @@ def _rows(tsv: Path) -> int:
         return max(sum(1 for _ in handle) - 1, 0)
 
 
-def run_aleapp(task, cmd: list[str], env: dict, log_path: str) -> deque:
-    """Run ALEAPP, sending progress; returns the last lines of its output."""
+def run_aleapp(task, cmd: list[str], env: dict, log_path: str, secrets=()) -> deque:
+    """Run ALEAPP, sending progress; returns the last lines of its output.
+
+    Secrets (passwords, keys) are blanked out of the output that is kept.
+    """
+    secrets = [secret for secret in secrets if secret]
     tail = deque(maxlen=LOG_TAIL)
     last_progress = time.monotonic()
     with open(log_path, "w", encoding="utf-8") as log, subprocess.Popen(
@@ -159,6 +164,8 @@ def run_aleapp(task, cmd: list[str], env: dict, log_path: str) -> deque:
         errors="replace",
     ) as process:
         for line in process.stdout:
+            for secret in secrets:
+                line = line.replace(secret, "********")
             log.write(line)
             if line.strip():
                 tail.append(line.rstrip())
@@ -274,7 +281,9 @@ def aleapp_task(
                 kind, input_file["path"], str(out_dir), profile_path,
                 bool(image_password), bool(signal_key),
             )
-            tail = run_aleapp(self, cmd, env, str(work / "aleapp.log"))
+            tail = run_aleapp(
+                self, cmd, env, str(work / "aleapp.log"), (image_password, signal_key)
+            )
             report_dir = out_dir / aleapp.REPORT_FOLDER
             produced = (report_dir / "_TSV Exports").is_dir()
             if not produced and any(m in line for line in tail for m in aleapp.INPUT_ERRORS):
@@ -352,4 +361,128 @@ def aleapp_task(
         output_files=output_files,
         workflow_id=workflow_id,
         task_report=task_report.to_dict(),
+    )
+
+
+EXTRACT_TASK_NAME = "openrelik-worker-aleapp.tasks.extract"
+EXTRACT_TASK_METADATA = {
+    "display_name": "ALEAPP: Extract artifact files",
+    "description": (
+        "Extract the source files that selected ALEAPP artifacts read (mmssms.db,"
+        " contacts2.db, ...) from an Android full file system extraction, as separate"
+        " files with their original paths."
+    ),
+    "task_config": [
+        {
+            "name": "artifacts",
+            "label": "Artifacts",
+            "description": "ALEAPP artifacts whose source files to extract, such as get_calllogs.",
+            "type": "autocomplete",
+            "items": list(aleapp.MODULES),
+            "required": False,
+        },
+        {
+            "name": "profile",
+            "label": "Profile",
+            "description": "Or every artifact of an ALEAPP profile.",
+            "type": "select",
+            "items": sorted(aleapp.PROFILES),
+            "required": False,
+        },
+    ],
+}
+SEEK_SCRIPT = str(Path(__file__).with_name("leapp_seek.py"))
+
+
+def seek_files(task, kind, input_path, patterns, work: Path) -> list[dict]:
+    """Copy out the files matching patterns with ALEAPP's own file seekers."""
+    request = work / "seek.json"
+    request.write_text(json.dumps({
+        "type": kind,
+        "input": input_path,
+        "data_folder": str(work / "files"),
+        "patterns": patterns,
+        "result": str(work / "found.json"),
+    }))
+    run_aleapp(task, [aleapp.ALEAPP_PYTHON, SEEK_SCRIPT, str(request)], dict(os.environ),
+               str(work / "seek.log"))
+    return json.loads((work / "found.json").read_text())
+
+
+@celery.task(bind=True, name=EXTRACT_TASK_NAME, metadata=EXTRACT_TASK_METADATA)
+def extract(
+    self,
+    pipe_result: str = None,
+    input_files: list = None,
+    output_path: str = None,
+    workflow_id: str = None,
+    task_config: dict = None,
+) -> str:
+    """Extract the source files of selected ALEAPP artifacts."""
+    task_config = task_config or {}
+    input_files = get_input_files(pipe_result, input_files or [], filter=COMPATIBLE_INPUTS)
+    telemetry.add_attribute_to_current_span("input_files", input_files)
+    if not input_files:
+        raise RuntimeError("No Android extraction in the input files.")
+    plugins = aleapp.selected_plugins(
+        _split(task_config.get("artifacts")), task_config.get("profile")
+    )
+    if not plugins:
+        raise RuntimeError("Select artifacts or a profile to extract.")
+    # Each pattern belongs to the first selected artifact that has it.
+    pattern_artifact = {}
+    for plugin in plugins:
+        for pattern in aleapp.MODULES[plugin]["paths"]:
+            pattern_artifact.setdefault(pattern, plugin)
+
+    output_files = []
+    sections = []
+    for input_file in input_files:
+        name = input_file.get("display_name") or os.path.basename(input_file["path"])
+        kind = aleapp.input_type(name)
+        if kind == "raw":
+            raise RuntimeError(
+                f"{name}: extracting files from a disk image is not supported; use a tar"
+                " or zip extraction, or run 'ALEAPP: Android artifacts'."
+            )
+        self.send_event("task-progress", data={"file": name})
+        work = Path(tempfile.mkdtemp(prefix="aleapp-", dir=output_path))
+        per_artifact = Counter()
+        try:
+            found = seek_files(self, kind, input_file["path"], list(pattern_artifact), work)
+            data_folder = work / "files"
+            seen = set()
+            for item in found:
+                path = Path(item["path"])
+                if path in seen:
+                    continue
+                seen.add(path)
+                artifact = pattern_artifact[item["pattern"]]
+                per_artifact[artifact] += 1
+                output = create_output_file(
+                    output_path,
+                    display_name=path.name,
+                    original_path="/" + path.relative_to(data_folder).as_posix(),
+                    data_type=f"aleapp:file:{timeline.slug(artifact)}",
+                    source_file_id=input_file.get("id"),
+                )
+                shutil.move(path, output.path)
+                output_files.append(output.to_dict())
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        sections.append((name, per_artifact))
+
+    report = Report(f"ALEAPP file extraction ({len(output_files)} files)")
+    report.summary = f"Extracted {len(output_files)} files for {len(plugins)} artifacts."
+    for name, per_artifact in sections:
+        section = report.add_section()
+        section.add_header(name)
+        table = MarkdownTable(["Artifact", "Files"])
+        for plugin in plugins:
+            table.add_row([plugin, str(per_artifact.get(plugin, 0))])
+        section.add_table(table)
+    return create_task_result(
+        output_files=output_files,
+        workflow_id=workflow_id,
+        task_report=report.to_dict(),
     )

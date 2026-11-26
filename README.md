@@ -38,6 +38,19 @@ Outputs:
 
 ALEAPP has no timezone setting: times without an offset are treated as UTC.
 
+## Task: ALEAPP: Extract artifact files
+
+Pulls out the files that selected ALEAPP artifacts read, such as `get_calllogs` (contacts2.db), `get_build` (build.prop), each as
+its own OpenRelik file with its original path, for other workers: a SQLite viewer,
+Plaso, YARA, hashing. SQLite `-wal` and `-shm` files come along.
+
+- **Artifacts** or **Profile**: what to extract; one of them is required.
+- Input: a full file system extraction (tar, tar.gz, zip). Disk images are not supported here.
+- Data type `aleapp:file:<artifact>`; the task report counts the files per artifact.
+
+The files are found with ALEAPP's own file search, so they are the files the
+ALEAPP task would read.
+
 ## Deploy
 
 Add the worker to the OpenRelik `docker-compose.yml`:

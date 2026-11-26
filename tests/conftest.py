@@ -26,6 +26,7 @@ from src import aleapp
 
 FFS_FILES = {
     "data/data/com.android.providers.contacts/databases/calllog.db": b"sqlite",
+    "data/data/com.android.providers.contacts/databases/contacts2.db": b"contacts",
     "data/data/com.google.android.apps.messaging/databases/bugle_db": b"sqlite",
     "system/build.prop": b"ro.build.version.release=14",
 }
@@ -120,12 +121,51 @@ FAKE_ALEAPP = textwrap.dedent(
 )
 
 
+FAKE_SEARCH_FILES = textwrap.dedent(
+    """
+    import fnmatch, os, shutil, tarfile, zipfile
+
+    class _Seeker:
+        def search(self, pattern):
+            found = []
+            for name in self.names():
+                clean = name.lstrip("./")
+                if fnmatch.fnmatch("/" + clean, pattern):
+                    dest = os.path.join(self.data, clean)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    self.copy(name, dest)
+                    found.append(dest)
+            return found
+
+    class FileSeekerTar(_Seeker):
+        def __init__(self, path, data):
+            self.archive, self.data = tarfile.open(path, "r:*"), data
+        def names(self):
+            return [m.name for m in self.archive.getmembers() if m.isfile()]
+        def copy(self, name, dest):
+            with self.archive.extractfile(name) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+    class FileSeekerZip(_Seeker):
+        def __init__(self, path, data):
+            self.archive, self.data = zipfile.ZipFile(path), data
+        def names(self):
+            return [n for n in self.archive.namelist() if not n.endswith("/")]
+        def copy(self, name, dest):
+            with self.archive.open(name) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    """
+)
+
+
 @pytest.fixture
 def fake_aleapp(tmp_path, monkeypatch):
     """A stand-in aleapp.py that writes a small report; returns its record file."""
     folder = tmp_path / "aleapp"
     folder.mkdir()
     (folder / "aleapp.py").write_text(FAKE_ALEAPP)
+    (folder / "scripts").mkdir()
+    (folder / "scripts" / "search_files.py").write_text(FAKE_SEARCH_FILES)
     record = tmp_path / "args.json"
     monkeypatch.setattr(aleapp, "ALEAPP_DIR", str(folder))
     monkeypatch.setattr(aleapp, "ALEAPP_PYTHON", sys.executable)
