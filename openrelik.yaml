@@ -1,0 +1,12 @@
+# Showcase this worker on https://openrelik.org/marketplace
+publish: true
+
+# Worker Metadata. This section is required.
+display_name: ALEAPP
+description: Run ALEAPP on Android full file system extractions and disk images; HTML report, TSV per artifact, and a timeline for Timesketch or Elasticsearch.
+
+# Optional: Third-Party Tools Used by the Worker.
+tools:
+  - display_name: ALEAPP
+    description: Android Logs, Events, And Protobuf Parser.
+    url: https://github.com/abrignoni/ALEAPP
